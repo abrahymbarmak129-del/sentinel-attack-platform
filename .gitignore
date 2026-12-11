@@ -1,0 +1,16 @@
+# Build output
+build/
+out/
+*.o
+*.obj
+*.exe
+*.pdb
+
+# Results
+results.json
+*.log
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
