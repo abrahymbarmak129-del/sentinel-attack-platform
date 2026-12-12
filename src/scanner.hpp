@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,8 +19,14 @@ struct Result {
     std::string evidence;
 };
 
+// Called once per finished probe, with the probe's index and its result.
+using ResultSink = std::function<void(std::size_t, const Result&)>;
+
+// Runs every probe. When sink is set it is called as results land, so a caller
+// can stream them; cancel stops the pool at the next probe boundary.
 std::vector<Result> run_probes(const std::vector<Probe>& probes, int concurrency, int timeout_ms,
-                               double max_rps, bool verbose);
+                               double max_rps, bool verbose, const ResultSink& sink = nullptr,
+                               const std::atomic<bool>* cancel = nullptr);
 
 // Heuristic: a status code or body marker that means a filter answered instead
 // of the application.

@@ -8,6 +8,42 @@ it at anything else is unauthorised access in most jurisdictions. The tool
 refuses non-HTTP targets and refuses loopback and private range addresses
 unless you pass `--allow-local`.
 
+## Web console
+
+The binary serves a web console. It is the same page that is published at
+<https://abrahymbarmak129-del.github.io/sentinel-attack-platform/>, and it is not
+a mock-up: every row in it is a probe the binary actually sent.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/attack-platform serve --port 8080
+# open http://127.0.0.1:8080
+```
+
+`serve` keeps the command line tool exactly as it was and adds:
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/health` | version, uptime, running scans |
+| `GET /api/categories` | the ten categories and how many probes each builds |
+| `POST /api/preview` | the exact probe list for a target, sends nothing |
+| `POST /api/scans` | starts a scan in a background thread |
+| `GET /api/scans/<id>` | status and counters for one scan |
+| `GET /api/scans/<id>/results?since=N` | results as they land, so the table streams |
+| `GET /api/scans/<id>/report.json` / `.csv` | the finished report |
+| `POST /api/scans/<id>/cancel` | stop the remaining probes |
+
+The page holds no data of its own. If the console process is not running it says
+so and prints the three commands above; it never fills the table with invented
+traffic. GitHub Pages can serve the page but it cannot run a C++ process, so the
+published URL is the console UI and the backend is the binary on your machine.
+
+Assets live in `web/`; `docs/` is the same three files, published by GitHub Pages.
+`scripts/sync-docs.sh` copies one to the other.
+
+![the console](docs/preview.png)
+
 ## What it does
 
 Ten categories, each probe tagged with its category so you can group results

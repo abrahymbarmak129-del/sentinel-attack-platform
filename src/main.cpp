@@ -9,6 +9,7 @@
 #include "http.hpp"
 #include "payloads.hpp"
 #include "report.hpp"
+#include "server.hpp"
 #include "scanner.hpp"
 #include "target.hpp"
 #include "util.hpp"
@@ -62,6 +63,9 @@ R"(attack-platform - authorised HTTP attack surface probe
   --quiet                 only print the summary table
   --help                  this text
 
+Subcommands:
+  serve                   start the web console (see attack-platform serve --help)
+
 Categories: sqli, xss, traversal, cmdi, files, methods, redirect, ssrf, idor, brute
 
 Only run this against systems you own or have written permission to test.
@@ -110,7 +114,44 @@ std::string strip_trailing_slash(std::string s) {
 
 }  // namespace
 
+int run_serve_command(int argc, char** argv) {
+    ap::ServeOptions serve;
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        std::string value;
+        if (arg == "--help" || arg == "-h") {
+            std::cout <<
+R"(attack-platform serve - start the web console
+
+  --host ADDR        interface to bind (default 127.0.0.1; use 0.0.0.0 to share
+                     it on your network)
+  --port N           port to listen on (default 8080)
+  --web-dir PATH     directory holding the console assets (default: web next to
+                     the binary, then ./web)
+
+The console runs scans in the background and streams every probe result to the
+browser as it lands. Open the printed address to use it.
+)";
+            return 0;
+        }
+        if (take_value(argc, argv, i, "--host", value)) serve.host = value;
+        else if (take_value(argc, argv, i, "--port", value)) serve.port = std::atoi(value.c_str());
+        else if (take_value(argc, argv, i, "--web-dir", value)) serve.web_dir = value;
+        else {
+            std::cerr << "unknown argument for serve: " << arg << "\n";
+            return 2;
+        }
+    }
+    if (serve.port <= 0 || serve.port > 65535) {
+        std::cerr << "invalid port\n";
+        return 2;
+    }
+    return ap::run_server(serve);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "serve") return run_serve_command(argc, argv);
+
     Options opt;
     bool want_all = false;
 

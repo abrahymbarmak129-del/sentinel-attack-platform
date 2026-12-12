@@ -50,7 +50,8 @@ bool looks_blocked(int status, const std::string& body, const std::string& error
 }
 
 std::vector<Result> run_probes(const std::vector<Probe>& probes, int concurrency, int timeout_ms,
-                               double max_rps, bool verbose) {
+                               double max_rps, bool verbose, const ResultSink& sink,
+                               const std::atomic<bool>* cancel) {
     std::vector<Result> results(probes.size());
     if (probes.empty()) return results;
 
@@ -63,6 +64,7 @@ std::vector<Result> run_probes(const std::vector<Probe>& probes, int concurrency
 
     auto worker = [&]() {
         for (;;) {
+            if (cancel != nullptr && cancel->load()) return;
             std::size_t i = next.fetch_add(1);
             if (i >= probes.size()) return;
             const Probe& p = probes[i];
@@ -99,6 +101,7 @@ std::vector<Result> run_probes(const std::vector<Probe>& probes, int concurrency
             r.evidence = resp.error.empty() ? snippet(resp.body) : resp.error;
             results[i] = r;
             sent.fetch_add(1);
+            if (sink) sink(i, r);
 
             if (verbose) {
                 std::lock_guard<std::mutex> lock(print_mutex);

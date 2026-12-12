@@ -14,6 +14,7 @@ add_executable(attack-platform
     src/payloads.cpp
     src/scanner.cpp
     src/report.cpp
+    src/server.cpp
 )
 
 find_package(Threads REQUIRED)
