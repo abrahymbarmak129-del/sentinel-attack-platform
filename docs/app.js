@@ -1,413 +1,366 @@
-/* attack-platform console
- *
- * Talks to the C++ console (src/server.cpp). Every row in the results table is
- * a real probe the binary sent; there is no synthetic mode. When the backend
- * is not reachable the page says so instead of inventing data.
- */
-(() => {
-  'use strict';
+import { RULES, inspect } from './rules.js';
 
-  const $ = (id) => document.getElementById(id);
-  const DEFAULT_API = 'http://127.0.0.1:8080';
+const CAT = window.SENTINEL_CATALOG;
+const FAM = new Map(CAT.FAMILIES.map((f) => [f.id, f]));
+const $ = (id) => document.getElementById(id);
+const SEV = { 1: 'Low', 2: 'Medium', 3: 'High' };
+const LAYER_NAME = { WAF: 'WAF rule', 'ML-1': 'Flow model', 'ML-2': 'Request model', APP: 'Application', null: '—' };
 
-  const state = {
-    api: '',
-    online: false,
-    categories: [],
-    selected: new Set(),
-    job: null,          // {id, status, total, ...}
-    received: 0,        // results already pulled from the backend
-    rows: [],           // every result of the current scan
-    pollTimer: null,
-    startedAt: 0,
-    elapsedTimer: null,
-  };
+const state = { mode: 'sim', gateway: null, family: 'all', q: '', sel: null, rate: 'med', running: false };
 
-  /* ---------------------------------------------------------------- backend */
+/* ---------------------------------------------------------------- mode */
+async function detectMode() {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 1500);
+    const r = await fetch('/api/health', { cache: 'no-store', signal: ctl.signal });
+    clearTimeout(t);
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j && j.mode === 'real') { state.mode = 'real'; state.gateway = j.gateway; }
+  } catch { /* not served by the runner: simulation */ }
+}
 
-  function resolveApi() {
-    const fromQuery = new URLSearchParams(location.search).get('api');
-    if (fromQuery) return fromQuery.replace(/\/$/, '');
-    const saved = localStorage.getItem('ap.api');
-    if (saved) return saved;
-    if (location.protocol.startsWith('http') && !location.hostname.endsWith('github.io')) {
-      return location.origin;
-    }
-    return DEFAULT_API;
+function paintMode() {
+  const pill = $('modePill');
+  if (state.mode === 'real') {
+    pill.classList.add('real');
+    $('modeText').textContent = 'REAL LAB · LIVE';
+    $('tgtMode').textContent = 'YOUR GATEWAY';
+    $('tgtHost').textContent = state.gateway && state.gateway.target ? state.gateway.target : 'http://127.0.0.1:8787';
+    $('tgtCard').classList.add('real');
+    const g = state.gateway || {};
+    $('tgtNote').innerHTML = g.status === 'up'
+      ? 'Loopback only, fixed in the runner: no field on this page can change it. Gateway is up' + (g.mode ? ' in <b>' + esc(g.mode) + '</b> mode' : '') + '. Probes leave the runner, not your browser.'
+      : 'Loopback only, fixed in the runner. The gateway did not answer yet (' + esc(g.status || 'no reply') + ') — start it, then run a probe.';
+    $('footNote').innerHTML = '<b>Real mode.</b> Each probe is a real HTTP request to your own gateway on this machine. The verdict is the gateway\u2019s own answer; nothing is predicted.';
+    $('runBtn').textContent = 'Run against gateway';
+    $('runBtn').insertAdjacentHTML('beforeend', ' <span class="k">↵</span>');
+  } else {
+    $('tgtMode').textContent = 'SIMULATED';
+    $('tgtHost').textContent = 'lab.sentinel.local';
+    $('tgtNote').innerHTML = 'Fixed target. Every probe is evaluated in this page against the gateway\u2019s own rule set; no request leaves the browser.'
+      + '<span class="howto">Real mode: run <b>node runner/server.cjs</b> next to your gateway, then open <b>http://127.0.0.1:8790</b>.</span>';
+    $('runBtn').textContent = 'Evaluate rule set';
+    $('runBtn').insertAdjacentHTML('beforeend', ' <span class="k">↵</span>');
   }
+  $('ruleCount').textContent = RULES.length;
+  $('pathWaf').textContent = RULES.length + ' signature rules';
+}
 
-  async function api(path, options) {
-    const res = await fetch(state.api + path, Object.assign({ cache: 'no-store' }, options));
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
-    if (!res.ok) {
-      const message = (data && data.error) || (text || res.statusText);
-      throw new Error(message);
-    }
-    return data;
-  }
+/* ---------------------------------------------------------------- helpers */
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function fill(s, payload) {
+  const j = JSON.stringify(payload).slice(1, -1);
+  return String(s).split('{u}').join(encodeURIComponent(payload)).split('{j}').join(j).split('{p}').join(payload);
+}
+function probeLine(v, p) {
+  if (v.mode === 'sim') return p.m + '  ' + p.p;
+  const path = fill(p.p, p.pl ?? '');
+  return p.m + '  ' + (path.length > 74 ? path.slice(0, 71) + '…' : path);
+}
 
-  function setConnection(online, detail) {
-    state.online = online;
-    const pill = $('connPill');
-    pill.className = 'pill ' + (online ? 'live' : 'down');
-    $('connLabel').textContent = online ? 'connected' : 'offline';
-    $('connHost').textContent = state.api.replace(/^https?:\/\//, '');
-    $('offline').hidden = online;
-    $('offlineHost').textContent = state.api;
-    if (!online && detail) $('formNote').textContent = detail;
-    $('run').disabled = !online;
-    $('preview').disabled = !online;
-  }
-
-  async function checkHealth() {
-    try {
-      const health = await api('/api/health');
-      setConnection(true, '');
-      $('resultNote').textContent = `backend v${health.version} · ${health.categories} categories`;
-      return health;
-    } catch (err) {
-      setConnection(false, '');
-      $('resultNote').textContent = 'backend offline';
-      return null;
-    }
-  }
-
-  /* ------------------------------------------------------------- categories */
-
-  async function loadCategories() {
-    const data = await api('/api/categories');
-    state.categories = data.categories || [];
-    if (!state.selected.size) {
-      state.categories.forEach((c) => state.selected.add(c.id));
-    }
-    const total = state.categories.reduce((n, c) => n + c.probes, 0);
-    $('catCount').textContent = `${state.categories.length} categories · ${total} probes`;
-    renderChips();
-    const filter = $('filterCat');
-    filter.innerHTML = '<option value="">all categories</option>';
-    state.categories.forEach((c) => {
-      const opt = document.createElement('option');
-      opt.value = c.id;
-      opt.textContent = c.id;
-      filter.appendChild(opt);
-    });
-  }
-
-  function renderChips() {
-    const box = $('chips');
-    box.innerHTML = '';
-    state.categories.forEach((cat) => {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'chip' + (state.selected.has(cat.id) ? ' on' : '');
-      chip.title = cat.names.map((n) => n.name).join(', ');
-      chip.innerHTML = `<span>${cat.id}</span><span class="n">${cat.probes}</span>`;
-      chip.addEventListener('click', () => {
-        if (state.selected.has(cat.id)) state.selected.delete(cat.id);
-        else state.selected.add(cat.id);
-        renderChips();
-      });
-      box.appendChild(chip);
-    });
-  }
-
-  /* -------------------------------------------------------------- scan form */
-
-  function scanPayload() {
-    return {
-      target: $('target').value.trim(),
-      categories: [...state.selected],
-      concurrency: Number($('conc').value) || 4,
-      timeout_ms: Number($('timeout').value) || 5000,
-      max_rps: Number($('rps').value) || 8,
-      param: $('param').value.trim() || 'id',
-      test_path: $('testPath').value.trim() || '/',
-      login_path: $('loginPath').value.trim() || '/login',
-      redirect_path: $('redirectPath').value.trim() || '/',
-      allow_local: $('allowLocal').checked,
-    };
-  }
-
-  function note(text, bad) {
-    const el = $('formNote');
-    el.textContent = text || '';
-    el.style.color = bad ? 'var(--red)' : '';
-  }
-
-  async function startScan() {
-    const payload = scanPayload();
-    if (!payload.target) { note('enter a target url first', true); $('target').focus(); return; }
-    if (!payload.categories.length) { note('select at least one category', true); return; }
-    note('starting…');
-    try {
-      const job = await api('/api/scans', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      note(`scan ${job.id} running against ${job.target}`);
-      attachJob(job);
-    } catch (err) {
-      note(err.message, true);
-    }
-  }
-
-  async function preview() {
-    const payload = scanPayload();
-    if (!payload.target) { note('enter a target url first', true); return; }
-    try {
-      const data = await api('/api/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const box = $('previewBox');
-      box.innerHTML = '';
-      const head = document.createElement('div');
-      head.className = 'hint';
-      head.textContent = `${data.count} probes would be sent to ${data.target}`;
-      box.appendChild(head);
-      const list = document.createElement('div');
-      list.style.marginTop = '10px';
-      list.style.maxHeight = '320px';
-      list.style.overflow = 'auto';
-      data.probes.forEach((p) => {
-        const line = document.createElement('div');
-        line.className = 'hint';
-        line.style.padding = '2px 0';
-        line.textContent = `${p.method} ${p.url}`;
-        line.title = p.name;
-        list.appendChild(line);
-      });
-      box.appendChild(list);
-      note('');
-    } catch (err) {
-      note(err.message, true);
-    }
-  }
-
-  /* ----------------------------------------------------------------- results */
-
-  function attachJob(job) {
-    state.job = job;
-    state.received = 0;
-    state.rows = [];
-    state.startedAt = Date.now();
-    $('rows').innerHTML = '<tr><td colspan="8"><div class="empty">waiting for the first probe…</div></td></tr>';
-    $('stop').disabled = false;
-    $('exportJson').disabled = true;
-    $('exportCsv').disabled = true;
-    $('s-total').textContent = job.total ? ` / ${job.total}` : '';
-    renderStats();
-    pollJob();
-    startElapsed();
-  }
-
-  function startElapsed() {
-    clearInterval(state.elapsedTimer);
-    state.elapsedTimer = setInterval(() => {
-      if (!state.job) return;
-      if (state.job.status === 'running' || state.job.status === 'queued') {
-        $('s-elapsed').textContent = ((Date.now() - state.startedAt) / 1000).toFixed(1) + 's';
-      }
-    }, 100);
-  }
-
-  function renderStats() {
-    const job = state.job;
-    if (!job) return;
-    $('s-sent').childNodes[0].nodeValue = String(job.sent || 0);
-    $('s-total').textContent = job.total ? ` / ${job.total}` : '';
-    $('s-blocked').textContent = job.blocked || 0;
-    $('s-passed').textContent = job.passed || 0;
-    $('s-status').textContent = job.status;
-    $('s-status').className = 'v ' + (job.status === 'done' ? 'st-ok' : job.status === 'error' ? 'st-bad' : '');
-    const pct = job.total ? Math.min(100, (job.sent / job.total) * 100) : 0;
-    $('progress').style.width = pct + '%';
-    $('resultNote').textContent = `${job.id} · ${job.target}`;
-  }
-
-  async function pollJob() {
-    clearTimeout(state.pollTimer);
-    if (!state.job) return;
-    try {
-      const [job, chunk] = await Promise.all([
-        api('/api/scans/' + state.job.id),
-        api('/api/scans/' + state.job.id + '/results?since=' + state.received),
-      ]);
-      state.job = job;
-      if (chunk.results && chunk.results.length) {
-        chunk.results.forEach((r) => state.rows.push(r));
-        state.received += chunk.results.length;
-        renderRows();
-      }
-      renderStats();
-      if (job.status === 'running' || job.status === 'queued') {
-        state.pollTimer = setTimeout(pollJob, 400);
-      } else {
-        finishScan();
-      }
-    } catch (err) {
-      note(err.message, true);
-      state.pollTimer = setTimeout(pollJob, 1500);
-    }
-  }
-
-  function finishScan() {
-    const job = state.job;
-    $('stop').disabled = true;
-    clearInterval(state.elapsedTimer);
-    $('exportJson').disabled = false;
-    $('exportCsv').disabled = false;
-    const elapsed = ((Date.now() - state.startedAt) / 1000).toFixed(1);
-    $('s-elapsed').textContent = elapsed + 's';
-    note(job.status === 'cancelled'
-      ? `scan ${job.id} stopped after ${job.sent} probes`
-      : `scan ${job.id} finished: ${job.sent} probes, ${job.blocked} looked blocked`);
-    loadScans();
-  }
-
-  function stateOf(row) {
-    if (row.error) return 'error';
-    return row.blocked ? 'blocked' : 'passed';
-  }
-
-  function matches(row) {
-    const cat = $('filterCat').value;
-    const st = $('filterState').value;
-    const text = $('filterText').value.trim().toLowerCase();
-    if (cat && row.category !== cat) return false;
-    if (st && stateOf(row) !== st) return false;
-    if (text) {
-      const hay = (row.url + ' ' + row.probe + ' ' + row.category).toLowerCase();
-      if (!hay.includes(text)) return false;
-    }
-    return true;
-  }
-
-  function renderRows() {
-    const body = $('rows');
-    const visible = state.rows.filter(matches);
-    if (!visible.length) {
-      body.innerHTML = '<tr><td colspan="8"><div class="empty">No rows match this filter.</div></td></tr>';
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    visible.slice(-400).forEach((row) => {
-      const tr = document.createElement('tr');
-      const st = stateOf(row);
-      const statusClass = row.error ? 'st-err' : row.status >= 500 ? 'st-bad' : row.status >= 400 ? 'st-warn' : 'st-ok';
-      const cells = [
-        ['mono', String(row.i + 1)],
-        ['', row.category],
-        ['', row.probe],
-        ['', row.method],
-        [statusClass, row.error ? 'ERR' : String(row.status)],
-        ['', ''],
-        ['mono', String(row.elapsed_ms)],
-        ['url', row.url],
-      ];
-      cells.forEach(([cls, text], idx) => {
-        const td = document.createElement('td');
-        if (cls) td.className = cls;
-        if (idx === 5) {
-          const badge = document.createElement('span');
-          badge.className = 'badge ' + st;
-          badge.textContent = st;
-          td.appendChild(badge);
-          if (row.error) td.title = row.error;
-        } else {
-          td.textContent = text;
-        }
-        tr.appendChild(td);
-      });
-      frag.appendChild(tr);
-    });
-    body.innerHTML = '';
-    body.appendChild(frag);
-  }
-
-  async function loadScans() {
-    try {
-      const data = await api('/api/scans');
-      const list = data.scans || [];
-      const box = $('scans');
-      if (!list.length) {
-        box.innerHTML = '<div class="empty">No scans on this console yet.</div>';
-        return;
-      }
-      box.innerHTML = '';
-      list.forEach((job) => {
-        const row = document.createElement('div');
-        row.className = 'scan' + (state.job && state.job.id === job.id ? ' active' : '');
-        row.innerHTML = `<span class="id">${job.id}</span><span class="t" title="${job.target}">${job.target}</span><span class="s">${job.status}</span>`;
-        row.addEventListener('click', async () => {
-          const full = await api('/api/scans/' + job.id);
-          state.job = full;
-          state.rows = [];
-          state.received = 0;
-          $('rows').innerHTML = '<tr><td colspan="8"><div class="empty">loading results…</div></td></tr>';
-          const chunk = await api('/api/scans/' + job.id + '/results?since=0');
-          state.rows = chunk.results || [];
-          state.received = state.rows.length;
-          renderRows();
-          renderStats();
-          $('exportJson').disabled = false;
-          $('exportCsv').disabled = false;
-          $('stop').disabled = full.status !== 'running';
-          loadScans();
-        });
-        box.appendChild(row);
-      });
-    } catch (err) {
-      $('scans').innerHTML = '<div class="empty">could not load the scan list</div>';
-    }
-  }
-
-  async function stopScan() {
-    if (!state.job) return;
-    try {
-      await api('/api/scans/' + state.job.id + '/cancel', { method: 'POST' });
-      note('stopping after the probes already in flight…');
-    } catch (err) {
-      note(err.message, true);
-    }
-  }
-
-  function download(kind) {
-    if (!state.job) return;
-    window.open(state.api + '/api/scans/' + state.job.id + (kind === 'csv' ? '/report.csv' : '/report.json'), '_blank');
-  }
-
-  /* -------------------------------------------------------------------- init */
-
-  async function connect() {
-    state.api = resolveApi();
-    $('apiInput').value = state.api;
-    const health = await checkHealth();
-    if (health) {
-      try { await loadCategories(); } catch (e) { /* leave chips empty */ }
-      loadScans();
-    }
-  }
-
-  $('run').addEventListener('click', startScan);
-  $('preview').addEventListener('click', preview);
-  $('stop').addEventListener('click', stopScan);
-  $('exportJson').addEventListener('click', () => download('json'));
-  $('exportCsv').addEventListener('click', () => download('csv'));
-  ['filterCat', 'filterState'].forEach((id) => $(id).addEventListener('change', renderRows));
-  $('filterText').addEventListener('input', renderRows);
-  $('apiSave').addEventListener('click', () => {
-    const value = $('apiInput').value.trim().replace(/\/$/, '');
-    if (!value) return;
-    localStorage.setItem('ap.api', value);
-    connect();
+/* ---------------------------------------------------------------- index */
+function visible() {
+  const q = state.q.trim().toLowerCase();
+  return CAT.VECTORS.filter((v) => {
+    if (state.family !== 'all' && v.f !== state.family) return false;
+    if (!q) return true;
+    const fam = FAM.get(v.f);
+    const hay = [v.n, v.w, v.id, fam.name, fam.code, v.rule || '', ...(v.probes || []).map((p) => (p.pl ?? p.q ?? ''))].join(' ').toLowerCase();
+    return hay.includes(q);
   });
-  $('target').addEventListener('keydown', (e) => { if (e.key === 'Enter') startScan(); });
+}
 
-  connect();
-  setInterval(checkHealth, 5000);
-})();
+function renderIndex() {
+  const list = visible();
+  const box = $('index');
+  const groups = [];
+  const byFam = new Map();
+  for (const v of list) { if (!byFam.has(v.f)) byFam.set(v.f, []); byFam.get(v.f).push(v); }
+  let html = '';
+  let n = 0;
+  for (const [fid, vecs] of byFam) {
+    const f = FAM.get(fid);
+    html += '<div class="fam"><span class="fn">' + esc(f.code) + ' · ' + esc(f.name) + '</span><span class="fw">' + esc(f.what) + '</span></div>';
+    for (const v of vecs) {
+      n++;
+      const sel = state.sel === v.id ? 'true' : 'false';
+      html += '<button class="row" role="option" data-id="' + v.id + '" aria-selected="' + sel + '">'
+        + '<span class="n">' + String(n).padStart(2, '0') + '</span>'
+        + '<span class="nm">' + esc(v.n) + '</span>'
+        + '<span class="tag ' + (v.mode === 'real' ? 'r' : '') + '">' + (v.mode === 'real' ? 'REAL' : 'SIM') + '</span>'
+        + '</button>';
+    }
+  }
+  box.innerHTML = html || '<div class="empty-list">Nothing matches that filter.</div>';
+  const real = list.filter((v) => v.mode === 'real').length;
+  $('countLine').innerHTML = '<b>' + list.length + '</b> shown · ' + real + ' run for real · ' + (list.length - real) + ' simulation only';
+  for (const b of box.querySelectorAll('.row')) b.addEventListener('click', () => select(b.dataset.id));
+}
+
+function renderChips() {
+  const counts = new Map();
+  for (const v of CAT.VECTORS) counts.set(v.f, (counts.get(v.f) || 0) + 1);
+  let html = '<button class="chip" data-f="all" aria-pressed="' + (state.family === 'all') + '">All<i>' + CAT.VECTORS.length + '</i></button>';
+  for (const f of CAT.FAMILIES) {
+    html += '<button class="chip" data-f="' + f.id + '" aria-pressed="' + (state.family === f.id) + '">' + esc(f.code) + '<i>' + (counts.get(f.id) || 0) + '</i></button>';
+  }
+  const box = $('chips');
+  box.innerHTML = html;
+  for (const b of box.querySelectorAll('.chip')) b.addEventListener('click', () => {
+    state.family = b.dataset.f;
+    renderChips(); renderIndex();
+  });
+}
+
+/* ---------------------------------------------------------------- stage */
+function select(id) {
+  state.sel = id;
+  for (const b of document.querySelectorAll('.row')) b.setAttribute('aria-selected', b.dataset.id === id ? 'true' : 'false');
+  renderStage();
+  const st = document.getElementById('stage');
+  if (st && st.getBoundingClientRect().bottom > window.innerHeight) st.scrollIntoView({ block: 'nearest' });
+}
+
+function renderStage() {
+  const v = CAT.VECTORS.find((x) => x.id === state.sel);
+  $('emptyStage').hidden = !!v;
+  $('stageBody').hidden = !v;
+  if (!v) { $('ghost').textContent = ''; return; }
+  const f = FAM.get(v.f);
+  const idx = CAT.VECTORS.indexOf(v) + 1;
+  $('ghost').textContent = String(idx).padStart(2, '0');
+  $('crumb').innerHTML = 'Vector · ' + String(idx).padStart(2, '0') + ' · <b>' + esc(f.name) + '</b>';
+  $('vName').textContent = v.n;
+  $('vDesc').textContent = v.w;
+  $('vCat').textContent = f.code + ' · ' + f.owasp;
+  const modeEl = $('vMode');
+  modeEl.textContent = v.mode === 'real' ? 'Real request' : 'Simulation only';
+  modeEl.className = v.mode === 'real' ? 'good' : 'bad';
+  $('vDet').textContent = v.rule ? (LAYER_NAME[v.layer] || v.layer) + ' · ' + v.rule : (LAYER_NAME[v.layer] || v.layer);
+  $('vSev').textContent = SEV[v.sev] || '—';
+  $('vProbes').textContent = String(v.probes.length) + (v.probes.some((p) => p.repeat) ? ' ×' + Math.max(...v.probes.map((p) => p.repeat || 1)) : '');
+  const p0 = v.probes[0];
+  $('payloadNote').textContent = v.mode === 'real' ? (p0.m + ' ' + p0.p) : 'simulated step';
+  $('payloadText').textContent = v.mode === 'real'
+    ? (p0.m + ' ' + fill(p0.p, p0.pl ?? '') + (p0.body ? '\n' + fill(p0.body, p0.pl ?? '') : ''))
+    : (p0.m + ' ' + p0.p + '\n' + (p0.q || ''));
+  const run = $('runBtn');
+  const sendable = v.mode === 'real';
+  run.disabled = state.running || (!sendable && state.mode === 'real');
+  run.classList.toggle('sim', !sendable);
+  if (state.running) run.textContent = 'Running…';
+  else if (state.mode === 'real') run.textContent = sendable ? 'Run against gateway' : 'Simulation only — cannot send';
+  else run.textContent = sendable ? 'Evaluate rule set' : 'Simulation only';
+  if (!state.running) run.insertAdjacentHTML('beforeend', ' <span class="k">↵</span>');
+  for (const node of document.querySelectorAll('.node')) node.classList.toggle('on', node.dataset.layer === v.layer);
+}
+
+/* ---------------------------------------------------------------- trace */
+function resetTrace() {
+  $('trace').innerHTML = '<div class="tr-empty" id="trEmpty">Nothing sent yet. Select a vector and run it to watch each probe get judged.</div>';
+  $('sSent').textContent = '0'; $('sBlocked').textContent = '0'; $('sPassed').textContent = '0';
+  $('trCount').textContent = '0 probes';
+  $('bar').style.width = '0%';
+  $('verdict').textContent = 'Idle.';
+  $('verdict').className = 'verdict';
+}
+
+function addRow(kind, l1, l2, vd, ly) {
+  const empty = $('trEmpty');
+  if (empty) empty.remove();
+  const el = document.createElement('div');
+  el.className = 'tr ' + kind;
+  el.innerHTML = '<div class="l1">' + l1 + '</div><div class="vd">' + esc(vd) + '</div><div class="l2">' + l2 + '</div><div class="ly">' + esc(ly) + '</div>';
+  $('trace').appendChild(el);
+  $('trace').scrollTop = $('trace').scrollHeight;
+}
+
+function setStats(sent, blocked, passed) {
+  $('sSent').textContent = sent; $('sBlocked').textContent = blocked; $('sPassed').textContent = passed;
+  $('trCount').textContent = sent + (sent === 1 ? ' probe' : ' probes');
+}
+
+/* ---------------------------------------------------------------- run: simulation */
+async function runSim(v) {
+  resetTrace();
+  const total = v.probes.length;
+  let sent = 0, blocked = 0, passed = 0;
+  if (v.mode === 'sim') {
+    for (const p of v.probes) {
+      sent++;
+      addRow('e', '<b>' + esc(p.m) + '</b> ' + esc(p.p), 'simulated step · nothing was sent', 'SIM', LAYER_NAME[p.l] || p.l || '—');
+      setStats(sent, blocked, passed);
+      await new Promise((r) => setTimeout(r, 260));
+    }
+    $('verdict').className = 'verdict';
+    $('verdict').innerHTML = '<strong>Simulation only.</strong> ' + esc(v.why || 'This vector needs a target this page does not have.');
+    return;
+  }
+  for (const p of v.probes) {
+    const path = fill(p.p, p.pl ?? '');
+    const body = p.body === undefined ? '' : fill(p.body, p.pl ?? '');
+    const headers = {};
+    if (p.hd) for (const [k, val] of Object.entries(p.hd)) headers[k.toLowerCase()] = fill(val, p.pl ?? '');
+    const r = inspect({ url: path, body, headers }, 'normal');
+    sent++;
+    if (r.score >= 70) {
+      blocked++;
+      const top = r.matches.slice().sort((a, b) => b.score - a.score)[0];
+      addRow('b', '<b>' + esc(p.m) + '</b> ' + esc(path.length > 58 ? path.slice(0, 55) + '…' : path), 'rule match · score ' + r.score + ' · would be blocked', 'BLOCKED', top.id);
+    } else if (r.score > 0) {
+      blocked++;
+      addRow('b', '<b>' + esc(p.m) + '</b> ' + esc(path.length > 58 ? path.slice(0, 55) + '…' : path), 'weak match · score ' + r.score + ' · monitored, not blocked', 'MONITOR', r.matches[0].id);
+    } else {
+      passed++;
+      addRow('p', '<b>' + esc(p.m) + '</b> ' + esc(path.length > 58 ? path.slice(0, 55) + '…' : path), 'no WAF rule matches this payload', 'PASSES', LAYER_NAME[v.layer] || v.layer);
+    }
+    setStats(sent, blocked, passed);
+    $('bar').style.width = Math.round((sent / total) * 100) + '%';
+    await new Promise((r2) => setTimeout(r2, 240));
+  }
+  $('bar').style.width = '100%';
+  verdictSim(v, sent, blocked, passed);
+}
+
+function verdictSim(v, sent, blocked, passed) {
+  const el = $('verdict');
+  if (v.mode === 'sim') return;
+  if (blocked === sent) {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>Every probe matches a rule.</strong> The rule engine would stop all ' + sent + ' at the WAF. Real mode sends the same bytes at your gateway and shows its answer.';
+  } else if (passed > 0) {
+    el.className = 'verdict bad';
+    el.innerHTML = '<strong>' + passed + ' of ' + sent + ' probes match no WAF rule.</strong> They would reach the application: ' + esc(LAYER_NAME[v.layer] || v.layer) + ' is the layer that has to catch this, not the signature set.';
+  } else {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>' + blocked + ' of ' + sent + '</strong> match only weakly, so the gateway would log them without blocking.';
+  }
+}
+
+/* ---------------------------------------------------------------- run: real */
+async function runReal(v) {
+  resetTrace();
+  let sent = 0, blocked = 0, passed = 0;
+  addRow('e', '<b>Sending</b> ' + esc(v.id), 'to ' + esc(state.gateway && state.gateway.target || '127.0.0.1:8787') + ' · real requests', '…', '');
+  let out;
+  try {
+    const r = await fetch('/api/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: v.id, rate: state.rate }) });
+    out = await r.json();
+    if (!r.ok) throw new Error(out.error || 'runner error');
+  } catch (e) {
+    addRow('e', '<b>Runner error</b>', esc(String(e.message || e)), 'ERROR', '');
+    $('verdict').className = 'verdict bad';
+    $('verdict').innerHTML = '<strong>The runner could not send.</strong> Is the gateway on ' + esc(state.gateway && state.gateway.target || '127.0.0.1:8787') + ' running?';
+    return;
+  }
+  $('trace').innerHTML = '';
+  for (const res of out.results) {
+    sent++;
+    if (res.verdict === 'blocked') blocked++; else if (res.verdict === 'passed') passed++;
+    const kind = res.verdict === 'blocked' ? 'b' : res.verdict === 'passed' ? 'p' : 'e';
+    const vd = res.verdict === 'blocked' ? 'BLOCKED' : res.verdict === 'passed' ? 'PASSED' : 'ERROR';
+    const l2 = 'HTTP ' + (res.status || '—') + ' · ' + res.ms + ' ms' + (res.rule ? ' · ' + esc(res.rule) : res.message ? ' · ' + esc(res.message) : '') + (res.headerHit && res.headerHit.length ? ' · ' + esc(res.headerHit.join(' · ')) : (res.headerMissing && res.headerMissing.length ? ' · not set: ' + esc(res.headerMissing.join(', ')) : ''));
+    addRow(kind, '<b>' + esc(res.method) + '</b> ' + esc(res.path), l2, vd, res.layer ? LAYER_NAME[res.layer] || res.layer : '');
+    setStats(sent, blocked, passed);
+    $('bar').style.width = Math.round((sent / Math.max(1, out.results.length)) * 100) + '%';
+    await new Promise((r2) => setTimeout(r2, 40));
+  }
+  if (out.banCleared) {
+    addRow('e', '<b>Lab ban cleared</b> 127.0.0.1', 'the gateway banned this address (as designed for this vector) · ban lifted with the admin token so the next vector can run', 'UNBANNED', 'operator');
+  }
+  if (out.feed && out.feed.ok && out.feed.events && out.feed.events.length) {
+    const e = out.feed.events[0];
+    addRow('e', '<b>Gateway log</b> ' + esc(e.rule || ''), esc(out.feed.events.length + ' new event' + (out.feed.events.length === 1 ? '' : 's') + ' recorded · latest ' + (e.action || '') + ' at ' + (e.at || '').slice(11, 19) + ' · id ' + (e.id || '')), 'LOGGED', 'event feed');
+  } else if (out.feed && !out.feed.ok) {
+    addRow('e', '<b>Gateway log</b>', esc('not readable: ' + out.feed.error + ' — set SENTINEL_CTL_TOKEN when you start the runner'), 'NO FEED', '');
+  }
+  verdictReal(v, out);
+}
+
+function verdictReal(v, out) {
+  const el = $('verdict');
+  const s = out.summary;
+  if (out.coverage === 'caught') {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>Blocked by ' + esc(out.expectedRule) + '.</strong> ' + s.blocked + '/' + s.sent + ' requests refused, ' + s.passed + ' reached the app, and the gateway wrote ' + ((out.feed && out.feed.events) ? out.feed.events.length : 0) + ' event(s) to its log.';
+  } else if (out.coverage === 'missed') {
+    el.className = 'verdict bad';
+    el.innerHTML = '<strong>Coverage gap.</strong> Expected ' + esc(out.expectedRule) + ' to stop this; the gateway let ' + s.passed + '/' + s.sent + ' through. That is a real finding, not a bug in the console.';
+  } else if (out.coverage === 'blocked-by-another-rule') {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>Blocked, by a different rule than expected.</strong> Check the trace: the rule id on each row is the one the gateway actually fired.';
+  } else if (out.expectedRule === 'BRUTE-FORCE' && s.blocked > 0) {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>Counted and banned.</strong> The gateway logged each failed login and refused the request after the fifth (' + s.blocked + ' blocked, ' + s.passed + ' answered 401). ' + (out.banCleared ? 'The ban is cleared so the next vector can run.' : 'Clear it with the admin token before the next vector.');
+  } else if (s.blocked > 0) {
+    el.className = 'verdict';
+    el.innerHTML = '<strong>' + s.blocked + '/' + s.sent + ' blocked.</strong> ' + s.passed + ' reached the application. The application is the layer that has to handle those.';
+  } else {
+    el.className = 'verdict bad';
+    el.innerHTML = '<strong>Nothing blocked.</strong> All ' + s.passed + ' requests reached the app. For this vector the signature set has no coverage, and the app is the only defence.';
+  }
+}
+
+/* ---------------------------------------------------------------- run button */
+async function run() {
+  const v = CAT.VECTORS.find((x) => x.id === state.sel);
+  if (!v || state.running) return;
+  if (state.mode === 'real' && v.mode === 'sim') return;
+  state.running = true;
+  renderStage();
+  try {
+    if (state.mode === 'real') await runReal(v); else await runSim(v);
+  } finally {
+    state.running = false;
+    renderStage();
+  }
+}
+
+/* ---------------------------------------------------------------- wiring */
+function init() {
+  $('q').addEventListener('input', (e) => { state.q = e.target.value; renderIndex(); });
+  $('seg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-rate]');
+    if (!b) return;
+    state.rate = b.dataset.rate;
+    for (const x of $('seg').querySelectorAll('button')) x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
+  });
+  $('runBtn').addEventListener('click', run);
+  $('resetBtn').addEventListener('click', () => { resetTrace(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') { if (e.key === 'Escape') e.target.blur(); return; }
+    const list = visible();
+    const i = list.findIndex((v) => v.id === state.sel);
+    if (e.key === '/') { e.preventDefault(); $('q').focus(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); select((list[Math.min(list.length - 1, i + 1)] || list[0] || {}).id); }
+    else if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); select((list[Math.max(0, i - 1)] || list[0] || {}).id); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(); }
+    else if (/^[1-9]$/.test(e.key)) { const t = list[Number(e.key) - 1]; if (t) select(t.id); }
+  });
+  setInterval(() => {
+    const d = new Date();
+    $('clock').textContent = d.toTimeString().slice(0, 8);
+  }, 1000);
+  renderChips();
+  renderIndex();
+  resetTrace();
+  renderStage();
+}
+
+detectMode().then(() => {
+  paintMode();
+  init();
+  // Deep link: ?v=<vector id> selects it, &run=1 runs it. Useful for screenshots and demos.
+  const qs = new URLSearchParams(location.search);
+  const want = qs.get('v');
+  if (want && CAT.VECTORS.some((x) => x.id === want)) {
+    const v = CAT.VECTORS.find((x) => x.id === want);
+    state.family = 'all';
+    select(want);
+    const row = document.querySelector('.row[data-id="' + want + '"]');
+    if (row) row.scrollIntoView({ block: 'center' });
+    if (qs.get('run') === '1') setTimeout(run, 250);
+  }
+});
