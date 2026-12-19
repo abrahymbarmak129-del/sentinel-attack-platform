@@ -134,6 +134,9 @@ function renderStage() {
   $('crumb').innerHTML = 'Vector · ' + String(idx).padStart(2, '0') + ' · <b>' + esc(f.name) + '</b>';
   $('vName').textContent = v.n;
   $('vDesc').textContent = v.w;
+  const why = $('vWhy');
+  if (v.mode === 'sim') { why.hidden = false; why.innerHTML = '<b>Simulation only.</b> ' + esc(v.why || 'This vector needs a target this page does not have.'); }
+  else { why.hidden = true; why.innerHTML = ''; }
   $('vCat').textContent = f.code + ' · ' + f.owasp;
   const modeEl = $('vMode');
   modeEl.textContent = v.mode === 'real' ? 'Real request' : 'Simulation only';
